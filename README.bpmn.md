@@ -119,7 +119,7 @@ El generador convierte el `ProcessState` existente en un diagrama BPMN 2.0 compl
 
 ### Algoritmo de Layout
 
-El generador implementa un **algoritmo de layout manual optimizado** que calcula coordenadas exactas para todos los elementos:
+El generador implementa un **algoritmo de layout manual optimizado en escalera (zigzag)** que calcula coordenadas exactas para todos los elementos:
 
 ```typescript
 // Constantes de layout (pixeles)
@@ -136,15 +136,34 @@ const L = {
   TASK_H: 80,            // Alto de tareas
   H_GAP: 50,             // Espacio horizontal entre elementos
   R_PAD: 40,             // Padding derecho
+  STAIR_SPAN: 3,         // Lanes por grupo de escalera (zigzag)
+  CHANNEL_Y: 30,         // Canal vertical para aristas cross-lane
 };
 
-// Fórmula de ancho del pool
-poolWidth = PARTICIPANT_BAND + LANE_BAND + H_PAD + EVENT_W + H_GAP + 
-            (tasks × (TASK_W + H_GAP)) + EVENT_W + R_PAD;
+// Posición X del Start del lane i (zigzag en grupos de STAIR_SPAN)
+startX(i) = (i % STAIR_SPAN === 0) ? CONTENT_X + H_PAD : x(End_{i-1});
+
+// Ancho del pool = hasta el elemento más a la derecha de cualquier lane
+poolWidth = PARTICIPANT_BAND + LANE_BAND + maxLaneRight + R_PAD;
 
 // Altura del lane
 laneHeight = TASK_H + 2 × V_PAD;
 ```
+
+#### Escalera en zigzag (grupos de 3)
+
+Desde v3.0.4 los lanes **no** inician todos a la izquierda: el `Start` del lane `i+1` se ubica **directamente debajo** del `End` del lane `i` (mismo `x`), de modo que la transición de fase es una **caída vertical limpia**. La escalera se reinicia cada `STAIR_SPAN = 3` lanes (el lane 4 vuelve al margen izquierdo) y el patrón se repite en zigzag, manteniendo el ancho del diagrama acotado.
+
+#### Aristas entre fases: ruteo ortogonal
+
+- **Lanes en cascada** (`End_i → Start_{i+1}` con mismo `x` central): arista vertical de 2 waypoints (borde inferior del End → borde superior del Start).
+- **Reset de grupo** (lane 3→4): dogleg ortogonal de 4 waypoints — baja del End, cruza por la **banda de padding superior vacía** del lane destino (`CHANNEL_Y = 30px` sobre el tope del Start, tope efectivo `lane_top + 17 < V_PAD`) y baja al Start. Nunca atraviesa un elemento.
+
+#### Otras reglas de layout
+
+- **Eventos sin nombre**: `startEvent`/`endEvent` se emiten sin `name` (el lane ya muestra el nombre de la fase) — evita etiquetas duplicadas que se solapaban con tareas y aristas.
+- **Orden de tareas con actividades**: las entradas se ordenan por `(activity.order, task.order)`; las `phase.tasks` directas van al final. Evita el entremezclado de tareas entre actividades.
+- **IDs únicos por ocurrencia**: los ids sanitizados (`task-1` vs `task_1`, fases con id repetido) reciben sufijos `_2`, `_3`, … para no colisionar en el XML ni sobreescribir `dc:Bounds`.
 
 **Ventajas del layout manual:**
 - ✅ No requiere librería de layout externa (evita ~500KB adicionales)
@@ -488,6 +507,7 @@ const BpmnViewer = dynamic(() => import('./_components/bpmn-viewer'), {
 
 | Versión | Fecha | Cambios |
 |---------|-------|---------|
+| 3.0.4 | 2026-12-05 | **Fix layout "remontado" + escalera zigzag**: los lanes ya no inician todos a la izquierda — el `Start` del lane `i+1` queda debajo del `End` del lane `i` (transición vertical limpia) y la cascada se reinicia cada 3 lanes (zigzag). Aristas `End_i → Start_{i+1}` con ruteo ortogonal (vertical en cascada; dogleg por la banda de padding superior en resets), eliminando las diagonales que cruzaban todo el pool por encima de las tareas. Start/end events sin `name` (el lane ya muestra la fase) — se eliminan etiquetas solapadas. Orden de tareas por `(activity.order, task.order)` para no entremezclar actividades. IDs BPMN deduplicados por ocurrencia (`_2`, `_3`, …) para ids que colisionan tras `sanitizeId` o fases con id repetido. +10 tests unitarios en `bpmn-generator.test.ts` (48 total). |
 | Unreleased | 2026-04-21 | Actualización documental: referencias cruzadas al modelo C4, sincronización con arquitectura actual (5 stores Zustand, 28 módulos `lib/`) y estado global de 529+ tests unitarios. El generador BPMN y el visor no cambian. |
 | 2.1.0 | 2026-04-19 | Integración transversal con el motor declarativo de export Excel (`process.export`): las tareas `export-excel` se siguen mapeando como `serviceTask` en el diagrama. |
 | 2.0.0 | 2026-04-08 | **Implementación inicial completa**: generador XML BPMN, visor interactivo con `bpmn-js` 18, toggle Lista/BPMN, 39 tests unitarios (`__tests__/unit/lib/bpmn-generator.test.ts`). |
@@ -502,6 +522,6 @@ const BpmnViewer = dynamic(() => import('./_components/bpmn-viewer'), {
 
 ---
 
-**Documentación alineada con DevSecOps Process Tracker v2.1.0+ (rama `develop`).**
+**Documentación alineada con DevSecOps Process Tracker v3.0.4+ (rama `develop`).**
 
-Última actualización: 2026-04-21
+Última actualización: 2026-12-05
