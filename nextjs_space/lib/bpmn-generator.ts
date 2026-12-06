@@ -16,6 +16,8 @@ const L = {
   TASK_H: 80,
   H_GAP: 50,             // Gap between elements horizontally
   R_PAD: 40,             // Right padding after last element
+  STAIR_SPAN: 3,         // Lanes per staircase group (zigzag): lane content starts below prev lane's end
+  CHANNEL_Y: 30,         // Distance above the target event top used to route cross-lane edges
 } as const;
 
 // x where lane content area begins
@@ -83,49 +85,118 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
   const taskMeta: BpmnTaskMeta[] = [];
   const boundsMap = new Map<string, Bounds>();
 
-  // Collect and sort tasks per phase (flatten activities)
+  // Collect and sort tasks per phase (flatten activities).
+  // Tasks are ordered by (activity order, task order) so tasks from different
+  // activities never interleave; direct phase.tasks go last.
   interface PhaseEntry {
     task: TaskState;
     activityId?: string;
+    bpmnId: string;
   }
 
-  const phaseTasksMap = new Map<string, PhaseEntry[]>();
+  // Unique BPMN element ids per emitted element — two ids that sanitize to the
+  // same base (e.g. "task-1" and "task_1") must not collide or their DI bounds
+  // would overwrite each other and the XML would contain duplicate ids.
+  const idCounts = new Map<string, number>();
+  const uniqueId = (base: string): string => {
+    const n = idCounts.get(base) ?? 0;
+    idCounts.set(base, n + 1);
+    return n === 0 ? base : `${base}_${n + 1}`;
+  };
 
-  for (const phase of process.phases) {
-    const entries: PhaseEntry[] = [];
+  // Keyed by unique phase key (not raw phase.id — it may repeat across phases)
+  const phaseTasksMap = new Map<string, PhaseEntry[]>();
+  // Unique key per phase occurrence — Lane_/Start_/End_ ids derive from it
+  const phaseKeyMap = new Map<number, string>();
+
+  for (let i = 0; i < process.phases.length; i++) {
+    const phase = process.phases[i];
+    phaseKeyMap.set(i, uniqueId(sanitizeId(phase.id)));
+
+    interface RawEntry {
+      task: TaskState;
+      activityId?: string;
+      activityOrder: number;
+    }
+    const raw: RawEntry[] = [];
 
     if (phase.activities && phase.activities.length > 0) {
       for (const act of phase.activities) {
         for (const task of act.tasks) {
-          entries.push({ task, activityId: act.id });
+          raw.push({ task, activityId: act.id, activityOrder: act.order ?? 0 });
         }
       }
     }
     for (const task of phase.tasks ?? []) {
-      entries.push({ task });
+      raw.push({ task, activityOrder: Number.MAX_SAFE_INTEGER });
     }
 
-    entries.sort((a, b) => (a.task.order ?? 0) - (b.task.order ?? 0));
-    phaseTasksMap.set(phase.id, entries);
+    raw.sort((a, b) =>
+      a.activityOrder - b.activityOrder || (a.task.order ?? 0) - (b.task.order ?? 0)
+    );
+
+    phaseTasksMap.set(
+      phaseKeyMap.get(i)!,
+      raw.map((e) => ({
+        task: e.task,
+        activityId: e.activityId,
+        bpmnId: uniqueId(`Task_${sanitizeId(e.task.id)}`),
+      }))
+    );
   }
 
-  // Max tasks across phases → pool width
-  let maxTasks = 0;
-  for (const entries of phaseTasksMap.values()) {
-    maxTasks = Math.max(maxTasks, entries.length);
-  }
-
-  const poolWidth =
-    L.PARTICIPANT_BAND +
-    L.LANE_BAND +
-    L.H_PAD +
-    L.EVENT_W +
-    L.H_GAP +
-    maxTasks * (L.TASK_W + L.H_GAP) +
-    L.EVENT_W +
-    L.R_PAD;
-
+  // ============================================
+  // Staircase (zigzag) layout — lane i%STAIR_SPAN==0 starts at the left
+  // margin; the other lanes start directly below the previous lane's end
+  // event, so the End_i → Start_{i+1} edge is a clean vertical drop.
+  // ============================================
   const poolHeight = process.phases.length * LANE_H;
+
+  interface LaneLayout {
+    key: string;
+    laneId: string;
+    startId: string;
+    endId: string;
+    laneTop: number;
+  }
+
+  const laneLayouts: LaneLayout[] = [];
+  let currentY = L.POOL_Y;
+  let prevEndX = 0;
+  let contentRight = CONTENT_X + L.H_PAD;
+
+  for (let i = 0; i < process.phases.length; i++) {
+    const key = phaseKeyMap.get(i)!;
+    const laneId = `Lane_${key}`;
+    const startId = `Start_${key}`;
+    const endId = `End_${key}`;
+    const entries = phaseTasksMap.get(key) ?? [];
+
+    const startX = i % L.STAIR_SPAN === 0 ? CONTENT_X + L.H_PAD : prevEndX;
+    const eventY = currentY + (LANE_H - L.EVENT_H) / 2;
+    const taskY = currentY + (LANE_H - L.TASK_H) / 2;
+
+    boundsMap.set(startId, { x: startX, y: eventY, w: L.EVENT_W, h: L.EVENT_H });
+
+    for (let j = 0; j < entries.length; j++) {
+      boundsMap.set(entries[j].bpmnId, {
+        x: startX + L.EVENT_W + L.H_GAP + j * (L.TASK_W + L.H_GAP),
+        y: taskY,
+        w: L.TASK_W,
+        h: L.TASK_H,
+      });
+    }
+
+    const endX = startX + L.EVENT_W + L.H_GAP + entries.length * (L.TASK_W + L.H_GAP);
+    boundsMap.set(endId, { x: endX, y: eventY, w: L.EVENT_W, h: L.EVENT_H });
+
+    laneLayouts.push({ key, laneId, startId, endId, laneTop: currentY });
+    prevEndX = endX;
+    contentRight = Math.max(contentRight, endX + L.EVENT_W);
+    currentY += LANE_H;
+  }
+
+  const poolWidth = L.PARTICIPANT_BAND + L.LANE_BAND + (contentRight - CONTENT_X) + L.R_PAD;
 
   boundsMap.set('Pool_1', {
     x: L.POOL_X,
@@ -134,51 +205,13 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
     h: poolHeight,
   });
 
-  // Compute element bounds per phase
-  let currentY = L.POOL_Y;
-
-  for (const phase of process.phases) {
-    const laneId = `Lane_${sanitizeId(phase.id)}`;
-    const startId = `Start_${sanitizeId(phase.id)}`;
-    const endId = `End_${sanitizeId(phase.id)}`;
-    const entries = phaseTasksMap.get(phase.id) ?? [];
-
+  for (const { laneId, laneTop } of laneLayouts) {
     boundsMap.set(laneId, {
       x: L.POOL_X + L.PARTICIPANT_BAND,
-      y: currentY,
+      y: laneTop,
       w: poolWidth - L.PARTICIPANT_BAND,
       h: LANE_H,
     });
-
-    const eventY = currentY + (LANE_H - L.EVENT_H) / 2;
-    const taskY = currentY + (LANE_H - L.TASK_H) / 2;
-
-    boundsMap.set(startId, {
-      x: CONTENT_X + L.H_PAD,
-      y: eventY,
-      w: L.EVENT_W,
-      h: L.EVENT_H,
-    });
-
-    for (let j = 0; j < entries.length; j++) {
-      const bpmnId = `Task_${sanitizeId(entries[j].task.id)}`;
-      boundsMap.set(bpmnId, {
-        x: CONTENT_X + L.H_PAD + L.EVENT_W + L.H_GAP + j * (L.TASK_W + L.H_GAP),
-        y: taskY,
-        w: L.TASK_W,
-        h: L.TASK_H,
-      });
-    }
-
-    const endX =
-      CONTENT_X +
-      L.H_PAD +
-      L.EVENT_W +
-      L.H_GAP +
-      entries.length * (L.TASK_W + L.H_GAP);
-    boundsMap.set(endId, { x: endX, y: eventY, w: L.EVENT_W, h: L.EVENT_H });
-
-    currentY += LANE_H;
   }
 
   // ============================================
@@ -193,6 +226,18 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
   let flowCounter = 0;
   const nextFlowId = () => `Flow_${++flowCounter}`;
 
+  const pushEdge = (flowId: string, points: Array<[number, number]>): void => {
+    const wps = points
+      .map(([x, y]) => `        <di:waypoint x="${Math.round(x)}" y="${Math.round(y)}"/>`)
+      .join('\n');
+    diEdges.push(
+      `      <bpmndi:BPMNEdge id="${flowId}_di" bpmnElement="${flowId}">\n` +
+        `${wps}\n` +
+        `      </bpmndi:BPMNEdge>`
+    );
+  };
+
+  // Same-lane edge: straight line right-center → left-center
   const addEdge = (sourceId: string, targetId: string): void => {
     const flowId = nextFlowId();
     flowLines.push(
@@ -203,17 +248,44 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
     const tgt = boundsMap.get(targetId);
     if (!src || !tgt) return;
 
-    const srcX = Math.round(src.x + src.w);
-    const srcY = Math.round(src.y + src.h / 2);
-    const tgtX = Math.round(tgt.x);
-    const tgtY = Math.round(tgt.y + tgt.h / 2);
+    pushEdge(flowId, [
+      [src.x + src.w, src.y + src.h / 2],
+      [tgt.x, tgt.y + tgt.h / 2],
+    ]);
+  };
 
-    diEdges.push(
-      `      <bpmndi:BPMNEdge id="${flowId}_di" bpmnElement="${flowId}">\n` +
-        `        <di:waypoint x="${srcX}" y="${srcY}"/>\n` +
-        `        <di:waypoint x="${tgtX}" y="${tgtY}"/>\n` +
-        `      </bpmndi:BPMNEdge>`
+  // Cross-lane edge (End_i → Start_{i+1}): orthogonal route — exit bottom of the
+  // source event, run through the target lane's empty top padding band and enter
+  // the top of the target event. Never crosses a flow element.
+  const addCrossLaneEdge = (sourceId: string, targetId: string): void => {
+    const flowId = nextFlowId();
+    flowLines.push(
+      `    <bpmn:sequenceFlow id="${flowId}" sourceRef="${sourceId}" targetRef="${targetId}"/>`
     );
+
+    const src = boundsMap.get(sourceId);
+    const tgt = boundsMap.get(targetId);
+    if (!src || !tgt) return;
+
+    const sx = src.x + src.w / 2;
+    const sy = src.y + src.h;
+    const tx = tgt.x + tgt.w / 2;
+    const ty = tgt.y;
+
+    if (sx === tx) {
+      pushEdge(flowId, [
+        [sx, sy],
+        [tx, ty],
+      ]);
+    } else {
+      const channelY = ty - L.CHANNEL_Y;
+      pushEdge(flowId, [
+        [sx, sy],
+        [sx, channelY],
+        [tx, channelY],
+        [tx, ty],
+      ]);
+    }
   };
 
   const shapeXml = (id: string, bpmnEl: string, extra = ''): string => {
@@ -231,15 +303,13 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
 
   for (let i = 0; i < process.phases.length; i++) {
     const phase = process.phases[i];
-    const laneId = `Lane_${sanitizeId(phase.id)}`;
-    const startId = `Start_${sanitizeId(phase.id)}`;
-    const endId = `End_${sanitizeId(phase.id)}`;
-    const entries = phaseTasksMap.get(phase.id) ?? [];
+    const { laneId, startId, endId, key } = laneLayouts[i];
+    const entries = phaseTasksMap.get(key) ?? [];
 
     // Lane logical
     const refs = [
       startId,
-      ...entries.map((e) => `Task_${sanitizeId(e.task.id)}`),
+      ...entries.map((e) => e.bpmnId),
       endId,
     ];
     laneSetLines.push(
@@ -248,17 +318,12 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
         `\n      </bpmn:lane>`
     );
 
-    // Start / end events
-    elementLines.push(
-      `    <bpmn:startEvent id="${startId}" name="${escapeXml(phase.name)}"/>`
-    );
-    elementLines.push(
-      `    <bpmn:endEvent id="${endId}" name="${escapeXml(phase.name)}"/>`
-    );
+    // Start / end events — nameless: the lane already displays the phase name
+    elementLines.push(`    <bpmn:startEvent id="${startId}"/>`);
+    elementLines.push(`    <bpmn:endEvent id="${endId}"/>`);
 
     // Task elements
-    for (const { task, activityId } of entries) {
-      const bpmnId = `Task_${sanitizeId(task.id)}`;
+    for (const { task, activityId, bpmnId } of entries) {
       const bpmnType = getBpmnTaskType(task.type);
       elementLines.push(
         `    <bpmn:${bpmnType} id="${bpmnId}" name="${escapeXml(task.name)}"/>`
@@ -270,27 +335,22 @@ export function generateBpmnXml(process: ProcessState): BpmnGeneratorResult {
     if (entries.length === 0) {
       addEdge(startId, endId);
     } else {
-      addEdge(startId, `Task_${sanitizeId(entries[0].task.id)}`);
+      addEdge(startId, entries[0].bpmnId);
       for (let j = 1; j < entries.length; j++) {
-        addEdge(
-          `Task_${sanitizeId(entries[j - 1].task.id)}`,
-          `Task_${sanitizeId(entries[j].task.id)}`
-        );
+        addEdge(entries[j - 1].bpmnId, entries[j].bpmnId);
       }
-      addEdge(`Task_${sanitizeId(entries[entries.length - 1].task.id)}`, endId);
+      addEdge(entries[entries.length - 1].bpmnId, endId);
     }
 
-    // Phase connections: End_Pi → Start_P(i+1)
+    // Phase connections: End_Pi → Start_P(i+1) — orthogonal cross-lane route
     if (i < process.phases.length - 1) {
-      const nextStartId = `Start_${sanitizeId(process.phases[i + 1].id)}`;
-      addEdge(endId, nextStartId);
+      addCrossLaneEdge(endId, laneLayouts[i + 1].startId);
     }
 
     // DI shapes
     diShapes.push(shapeXml(laneId, laneId, ' isHorizontal="true"'));
     diShapes.push(shapeXml(startId, startId));
-    for (const { task } of entries) {
-      const bpmnId = `Task_${sanitizeId(task.id)}`;
+    for (const { bpmnId } of entries) {
       diShapes.push(shapeXml(bpmnId, bpmnId));
     }
     diShapes.push(shapeXml(endId, endId));

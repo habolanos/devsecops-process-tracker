@@ -428,4 +428,207 @@ describe('generateBpmnXml', () => {
       expect(xml).toContain('bpmnElement="Participant_1"');
     });
   });
+
+  // ============================================
+  // Staircase (zigzag) layout — v3.0.x
+  // ============================================
+  describe('staircase layout', () => {
+    const boundsOf = (xml: string, elementId: string) => {
+      const re = new RegExp(
+        `bpmnElement="${elementId}"[^>]*>\\s*<dc:Bounds x="([\\d.]+)" y="([\\d.]+)" width="([\\d.]+)" height="([\\d.]+)"`,
+        'm'
+      );
+      const m = xml.match(re);
+      if (!m) throw new Error(`No bounds for ${elementId}`);
+      return { x: +m[1], y: +m[2], w: +m[3], h: +m[4] };
+    };
+
+    const makePhase = (id: string, taskIds: string[], order: number) => ({
+      id,
+      name: id,
+      description: '',
+      order,
+      progress: 0,
+      activities: [],
+      tasks: taskIds.map((tid, j) => makeTask(tid, tid, j + 1)),
+      dynamicLinks: [],
+    });
+
+    const fourPhases = makeProcess({
+      phases: [
+        makePhase('ph-1', ['t-1-1', 't-1-2'], 1),
+        makePhase('ph-2', ['t-2-1'], 2),
+        makePhase('ph-3', ['t-3-1'], 3),
+        makePhase('ph-4', ['t-4-1'], 4),
+      ],
+    });
+
+    it('starts the next lane directly below the previous lane end event (cascade)', () => {
+      const { xml } = generateBpmnXml(fourPhases);
+      const end1 = boundsOf(xml, 'End_ph_1');
+      const start2 = boundsOf(xml, 'Start_ph_2');
+      const end2 = boundsOf(xml, 'End_ph_2');
+      const start3 = boundsOf(xml, 'Start_ph_3');
+
+      expect(start2.x).toBe(end1.x);
+      expect(start3.x).toBe(end2.x);
+      expect(start2.y).toBeGreaterThan(end1.y);
+      expect(start3.y).toBeGreaterThan(start2.y);
+    });
+
+    it('resets to the left margin after a staircase group of 3 lanes (zigzag)', () => {
+      const { xml } = generateBpmnXml(fourPhases);
+      const start1 = boundsOf(xml, 'Start_ph_1');
+      const start4 = boundsOf(xml, 'Start_ph_4');
+
+      expect(start4.x).toBe(start1.x);
+      expect(start4.y).toBeGreaterThan(boundsOf(xml, 'Start_ph_3').y);
+    });
+
+    it('widens the pool to contain the rightmost element of any lane', () => {
+      const { xml } = generateBpmnXml(fourPhases);
+      const pool = boundsOf(xml, 'Participant_1');
+      for (const id of ['End_ph_1', 'End_ph_2', 'End_ph_3', 'End_ph_4']) {
+        const b = boundsOf(xml, id);
+        expect(b.x + b.w).toBeLessThanOrEqual(pool.x + pool.w);
+      }
+    });
+
+    it('routes the phase transition vertically when lanes are in cascade', () => {
+      const { xml } = generateBpmnXml(fourPhases);
+      // Flow End_ph_1 → Start_ph_2 must be a vertical drop (same x waypoints)
+      const f = xml.match(
+        /<bpmn:sequenceFlow id="(Flow_\d+)" sourceRef="End_ph_1" targetRef="Start_ph_2"\/>/
+      );
+      expect(f).not.toBeNull();
+      const edgeXml = xml.match(
+        new RegExp(`<bpmndi:BPMNEdge id="${f![1]}_di"[\\s\\S]*?<\\/bpmndi:BPMNEdge>`)
+      )![0];
+      const wps = [...edgeXml.matchAll(/<di:waypoint x="([\d.]+)" y="([\d.]+)"\/>/g)].map((m) => [
+        +m[1], +m[2],
+      ]);
+      expect(wps).toHaveLength(2);
+      expect(wps[0][0]).toBe(wps[1][0]);   // same x → vertical
+      expect(wps[0][1]).toBeLessThan(wps[1][1]); // top → bottom
+    });
+
+    it('routes group-reset edges orthogonally without crossing elements', () => {
+      const { xml } = generateBpmnXml(fourPhases);
+      const f = xml.match(
+        /<bpmn:sequenceFlow id="(Flow_\d+)" sourceRef="End_ph_3" targetRef="Start_ph_4"\/>/
+      );
+      expect(f).not.toBeNull();
+      const edgeRe = new RegExp(
+        `<bpmndi:BPMNEdge id="${f![1]}_di"[\\s\\S]*?<\\/bpmndi:BPMNEdge>`
+      );
+      const edgeXml = xml.match(edgeRe)![0];
+      const wps = [...edgeXml.matchAll(/<di:waypoint x="([\d.]+)" y="([\d.]+)"\/>/g)].map((m) => [
+        +m[1], +m[2],
+      ]);
+      // Dogleg: down → left → down (4 waypoints)
+      expect(wps).toHaveLength(4);
+      expect(wps[0][0]).toBe(wps[1][0]);          // first segment vertical
+      expect(wps[1][1]).toBe(wps[2][1]);          // middle segment horizontal
+      expect(wps[2][0]).toBe(wps[3][0]);          // last segment vertical
+      // Channel runs above the target lane's elements (inside its top padding)
+      const start4 = boundsOf(xml, 'Start_ph_4');
+      expect(wps[1][1]).toBeLessThan(start4.y);
+    });
+  });
+
+  // ============================================
+  // Event labels — no redundant phase name
+  // ============================================
+  describe('event labels', () => {
+    it('does not set a name on generated start/end events', () => {
+      const process = makeProcess({
+        phases: [{
+          id: 'phase-1', name: 'Very Long Phase Name', description: '', order: 1, progress: 0,
+          activities: [], tasks: [makeTask('t1', 'Task')], dynamicLinks: [],
+        }],
+      });
+      const { xml } = generateBpmnXml(process);
+      expect(xml).toContain('<bpmn:startEvent id="Start_phase_1"/>');
+      expect(xml).toContain('<bpmn:endEvent id="End_phase_1"/>');
+      // lane keeps the phase name instead
+      expect(xml).toContain('<bpmn:lane id="Lane_phase_1" name="Very Long Phase Name">');
+    });
+  });
+
+  // ============================================
+  // Activity-aware task ordering
+  // ============================================
+  describe('activity ordering', () => {
+    it('orders tasks by activity order first, then task order', () => {
+      const process = makeProcess({
+        phases: [{
+          id: 'p1', name: 'P', description: '', order: 1, progress: 0,
+          activities: [
+            {
+              id: 'act-late', name: 'Late', description: '', order: 2, progress: 0,
+              tasks: [makeTask('t-late-1', 'Late 1', 1)],
+              dynamicLinks: [], images: [],
+            },
+            {
+              id: 'act-early', name: 'Early', description: '', order: 1, progress: 0,
+              tasks: [makeTask('t-early-1', 'Early 1', 1)],
+              dynamicLinks: [], images: [],
+            },
+          ],
+          tasks: [],
+          dynamicLinks: [],
+        }],
+      });
+      const { xml, taskMeta } = generateBpmnXml(process);
+      // act-early (order 1) must come before act-late (order 2) even though
+      // both tasks have order=1 and act-late was declared first
+      expect(taskMeta[0].taskId).toBe('t-early-1');
+      expect(taskMeta[1].taskId).toBe('t-late-1');
+      expect(xml).toContain('sourceRef="Start_p1" targetRef="Task_t_early_1"');
+      expect(xml).toContain('sourceRef="Task_t_early_1" targetRef="Task_t_late_1"');
+    });
+  });
+
+  // ============================================
+  // Unique element ids (sanitize collisions)
+  // ============================================
+  describe('unique element ids', () => {
+    it('deduplicates task ids that sanitize to the same base', () => {
+      const process = makeProcess({
+        phases: [{
+          id: 'p1', name: 'P', description: '', order: 1, progress: 0,
+          activities: [],
+          tasks: [makeTask('task-1', 'Dash'), makeTask('task_1', 'Underscore', 2)],
+          dynamicLinks: [],
+        }],
+      });
+      const { xml, taskMeta } = generateBpmnXml(process);
+      expect(xml).toContain('id="Task_task_1"');
+      expect(xml).toContain('id="Task_task_1_2"');
+      // taskMeta maps each task to its own element
+      const ids = taskMeta.map((m) => m.bpmnElementId);
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('never emits two elements with the same id', () => {
+      const process = makeProcess({
+        phases: [
+          {
+            id: 'phase-a', name: 'A', description: '', order: 1, progress: 0,
+            activities: [],
+            tasks: [makeTask('dup', 'T1'), makeTask('dup', 'T1bis', 2)],
+            dynamicLinks: [],
+          },
+          {
+            id: 'phase_a', name: 'A2', description: '', order: 2, progress: 0,
+            activities: [], tasks: [], dynamicLinks: [],
+          },
+        ],
+      });
+      const { xml } = generateBpmnXml(process);
+      const ids = [...xml.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+      const dupes = ids.filter((id, i) => ids.indexOf(id) !== i);
+      expect(dupes).toEqual([]);
+    });
+  });
 });
