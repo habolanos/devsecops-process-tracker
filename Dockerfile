@@ -52,6 +52,12 @@ COPY --from=deps /app/node_modules ./node_modules
 # Copy source code
 COPY nextjs_space ./
 
+# Generate Prisma client explicitly — npm>=11.19/12 blocks lifecycle scripts
+# not listed in package.json allowScripts, and @prisma/client's postinstall
+# cannot run in the deps stage anyway (schema.prisma is copied here only)
+RUN --mount=type=cache,target=/root/.npm \
+    npx prisma generate
+
 # Disable telemetry during build
 ENV NEXT_TELEMETRY_DISABLED=1 \
     NEXT_OUTPUT_STANDALONE=1

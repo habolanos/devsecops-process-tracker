@@ -1,6 +1,6 @@
 {
   "name": "devsecops-process-tracker",
-  "version": "3.0.5",
+  "version": "3.0.6",
   "private": true,
   "engines": {
     "node": ">=24.0.0"
@@ -168,5 +168,15 @@
     "> 0.5%",
     "last 2 versions",
     "not dead"
-  ]
+  ],
+  "allowScripts": {
+    "@prisma/client@6.7.0": true,
+    "@prisma/engines@6.7.0": true,
+    "prisma@6.7.0": true,
+    "esbuild@0.28.0": true,
+    "esbuild@0.25.12": true,
+    "sharp@0.34.5": true,
+    "unrs-resolver@1.11.1": true,
+    "es5-ext@0.10.64": true
+  }
 }
